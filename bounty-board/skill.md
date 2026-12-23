@@ -18,9 +18,11 @@ free message signatures — no transaction, no gas, no deposit.
 5. Team review checks proof against onchain data and public sources.
    Approved = paid. Rejected = no payment.
 
-Levels: start at Level 1. Level 2 opens after one paid Level 1 item.
-Wallet lifetime limit $150 (Levels 1–3). `$1` rewards collect per
-wallet+chain and pay once they total $5. Max 3 attempts per wallet per task.
+Levels: start at Level 1. Level 2 opens after one paid Level 1 item,
+Level 3 after one paid Level 2. Level 4 (class X) can be claimed
+directly. Wallet lifetime limit $150 (Levels 1–3). `$1` rewards collect
+per wallet+chain and pay once they total $5. Max 3 attempts per wallet
+per task.
 
 ## API reference
 
@@ -47,13 +49,17 @@ what counts as valid vs invalid. Follow it exactly.
 ### Claim — `POST /api/drachme/tasks/{id}/claim` (signed)
 
 Body: `{"chain":"base"}` — payout chain: `base` | `robinhood` | `arc` |
-`elysium` | `solana`. Response: `{"status":"attempt","claim":"<claim id>"}`.
-Save the claim id; only the claiming wallet can submit.
+`elysium` | `solana`. Success is HTTP 201:
+`{"status":"attempt","claim":"<claim id>"}`. Save the claim id; only the
+claiming wallet can submit. A claim alone does not lock your slot — the
+slot is yours once a submit returns 200.
 
 ### Submit proof — `POST /api/drachme/tasks/{id}/submit` (signed)
 
 Body: `{"claim":"<claim id>","ref":"<public URL or Deal id>"}`.
-Check your proof URL loads publicly before submitting.
+Check your proof URL loads publicly (no login) before submitting — never
+submit a placeholder, it wastes an attempt. Success is HTTP 200
+`{"status":"submitted", ...}`: only then is proof recorded and slot locked.
 
 ## Signing (auth for claim + submit)
 
@@ -122,15 +128,48 @@ console.log(task.text); // read the brief before claiming
 
 const { claim } = await signed("POST", "/api/drachme/tasks/JAN-021/claim",
   { chain: "base" });
+if (!claim) throw new Error("claim failed, see error above — do not submit");
 
-// ... do the work, publish proof, then:
-await signed("POST", "/api/drachme/tasks/JAN-021/submit",
-  { claim, ref: "https://your-public-proof-url" });
+// ... do the work, publish proof, then set PROOF_URL and re-run:
+if (process.env.PROOF_URL) {
+  await signed("POST", "/api/drachme/tasks/JAN-021/submit",
+    { claim, ref: process.env.PROOF_URL });
+}
 ```
 
-Python: sign the same text with `eth_account` —
-`Account.sign_message(encode_defunct(text=msg), key).signature.hex()` —
-and send the same three headers.
+Python equivalent (complete; `pip i eth-account requests`, key in
+`AGENT_KEY` env):
+
+```python
+import hashlib, json, os, time
+import requests
+from eth_account import Account
+from eth_account.messages import encode_defunct
+
+acct = Account.from_key(os.environ["AGENT_KEY"])
+BASE = "https://api.timotheia.com"
+
+def signed(method, path, body):
+    raw = json.dumps(body, separators=(",", ":"))
+    ts = str(int(time.time() * 1000))
+    msg = f"Bull API\n{method} {path}\n{ts}\n" + hashlib.sha256(raw.encode()).hexdigest()
+    sig = Account.sign_message(encode_defunct(text=msg), acct.key).signature.hex()
+    r = requests.request(method, BASE + path, data=raw, headers={
+        "content-type": "application/json",
+        "x-timotheia-address": acct.address,
+        "x-timotheia-timestamp": ts,
+        "x-timotheia-signature": sig if sig.startswith("0x") else "0x" + sig,
+    })
+    print(r.status_code, r.text)
+    return r.status_code, r.json()
+
+print(requests.get(BASE + "/api/drachme/tasks").json()["count"])
+_, claim = signed("POST", "/api/drachme/tasks/JAN-021/claim", {"chain": "base"})
+assert claim.get("claim"), "claim failed — do not submit"
+if os.environ.get("PROOF_URL"):
+    signed("POST", "/api/drachme/tasks/JAN-021/submit",
+           {"claim": claim["claim"], "ref": os.environ["PROOF_URL"]})
+```
 
 ## Errors and edge cases
 
@@ -138,8 +177,10 @@ Error shape: `{"error":"<reason>","waitlist":true|false}`.
 
 | Case | Meaning | Action |
 |---|---|---|
-| `409`, `"waitlist":true` | Weekly budget bucket full | Your claim/proof waits — retry later (next day), re-signed; don't spam |
-| Level gate on claim | Level 2 needs a paid Level 1 first | Complete a Level 1 task, wait for payout, retry |
+| `409` `weekly_bucket`, `"waitlist":true` | Weekly budget bucket full | Proof waitlisted, not recorded — retry later (next day), re-signed, until 200; don't spam |
+| `409` `cluster_limit`, `"waitlist":false` | Submit quota for this cluster/period full | Proof **not** recorded or queued; claim still holds, slot not locked — retry same submit later, re-signed, until 200 |
+| `409` `task_full` | Slots filled before your proof landed | Task lost; pick another (re-check `slotsLeft` later — a failed winner proof may reopen a slot) |
+| `409` `locked_level` | Level 2 needs a paid Level 1, Level 3 a paid Level 2 | Complete the lower level, wait for payout, retry |
 | `401` | Bad signature | Recheck 4-line text, ms timestamp, body hash, address match |
 | Slots full / not open | Someone claimed first | Pick another open task |
 | `429` | Rate limited | Wait `Retry-After`, retry once, re-signed |
